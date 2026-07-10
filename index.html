@@ -1,0 +1,661 @@
+from pathlib import Path
+
+html = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Basketball Block Challenge</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(#87ceeb 0 58%, #d8904c 58%);
+      font-family: Arial, sans-serif;
+      color: white;
+      overflow: hidden;
+    }
+    .wrap {
+      width: min(1000px, 100vw);
+      text-align: center;
+    }
+    h1 { margin: 8px 0; text-shadow: 2px 2px #222; }
+    .hud {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .box {
+      background: rgba(0,0,0,.65);
+      padding: 8px 14px;
+      border-radius: 10px;
+      min-width: 120px;
+      font-weight: bold;
+    }
+    canvas {
+      display: block;
+      width: min(960px, 100vw);
+      height: auto;
+      margin: auto;
+      border: 5px solid #fff;
+      border-radius: 12px;
+      background: #77c9f5;
+      touch-action: none;
+    }
+    .instructions {
+      margin: 8px auto;
+      max-width: 900px;
+      padding: 8px;
+      border-radius: 10px;
+      background: rgba(0,0,0,.65);
+      line-height: 1.45;
+    }
+    button {
+      border: 0;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🏀 Basketball Block Challenge</h1>
+  <div class="hud">
+    <div class="box">Score: <span id="score">0</span></div>
+    <div class="box">Blocked: <span id="blocked">0</span></div>
+    <div class="box">Misses: <span id="misses">0</span></div>
+    <div class="box">Time: <span id="time">45</span></div>
+  </div>
+
+  <canvas id="game" width="960" height="560"></canvas>
+
+  <div class="instructions">
+    Move with <b>A/D</b> or <b>←/→</b>. Aim with the mouse.
+    Hold <b>Space</b> or the mouse button to charge, then release to shoot.
+    The defender moves and jumps to block the ball. Score as many baskets as possible!
+  </div>
+  <button id="restart">Restart Game</button>
+</div>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const scoreEl = document.getElementById("score");
+const blockedEl = document.getElementById("blocked");
+const missesEl = document.getElementById("misses");
+const timeEl = document.getElementById("time");
+const restartBtn = document.getElementById("restart");
+
+const keys = {};
+let mouse = { x: 700, y: 180, down: false };
+let score, blocked, misses, timeLeft, gameOver, lastTime, timerAccumulator;
+let charging = false;
+let power = 0;
+let powerDirection = 1;
+let message = "";
+let messageTimer = 0;
+
+const gravity = 900;
+
+const player = {
+  x: 145, y: 430, w: 55, h: 105, speed: 270
+};
+
+const defender = {
+  x: 480, y: 420, w: 58, h: 115,
+  baseY: 420, vx: 150, jumpV: 0, cooldown: 0
+};
+
+const hoop = {
+  rimX: 815, rimY: 205, rimW: 82,
+  backboardX: 900, backboardY: 105,
+  backboardW: 12, backboardH: 145
+};
+
+const ball = {
+  x: 0, y: 0, r: 14,
+  vx: 0, vy: 0,
+  active: false,
+  scored: false,
+  touchedRim: false
+};
+
+function resetGame() {
+  score = 0;
+  blocked = 0;
+  misses = 0;
+  timeLeft = 45;
+  gameOver = false;
+  lastTime = performance.now();
+  timerAccumulator = 0;
+  player.x = 145;
+  defender.x = 480;
+  defender.y = defender.baseY;
+  defender.jumpV = 0;
+  defender.cooldown = 0;
+  charging = false;
+  power = 0;
+  message = "Get ready!";
+  messageTimer = 1.5;
+  resetBall();
+  updateHUD();
+}
+
+function resetBall() {
+  ball.active = false;
+  ball.scored = false;
+  ball.touchedRim = false;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.x = player.x + player.w + 9;
+  ball.y = player.y + 25;
+}
+
+function updateHUD() {
+  scoreEl.textContent = score;
+  blockedEl.textContent = blocked;
+  missesEl.textContent = misses;
+  timeEl.textContent = Math.max(0, Math.ceil(timeLeft));
+}
+
+function getAimAngle() {
+  const handX = player.x + player.w + 9;
+  const handY = player.y + 25;
+  let dx = mouse.x - handX;
+  let dy = mouse.y - handY;
+  let angle = Math.atan2(dy, dx);
+
+  // Keep the shot generally upward and toward the hoop.
+  angle = Math.max(-1.45, Math.min(-0.18, angle));
+  return angle;
+}
+
+function shoot() {
+  if (ball.active || gameOver) return;
+  const angle = getAimAngle();
+  const speed = 480 + power * 430;
+  ball.active = true;
+  ball.scored = false;
+  ball.touchedRim = false;
+  ball.x = player.x + player.w + 9;
+  ball.y = player.y + 25;
+  ball.vx = Math.cos(angle) * speed;
+  ball.vy = Math.sin(angle) * speed;
+  charging = false;
+  power = 0;
+
+  // Defender reacts to each shot.
+  defender.cooldown = 0.25 + Math.random() * 0.18;
+}
+
+function showMessage(text, seconds = 1) {
+  message = text;
+  messageTimer = seconds;
+}
+
+function circleRectCollision(cx, cy, r, rx, ry, rw, rh) {
+  const closestX = Math.max(rx, Math.min(cx, rx + rw));
+  const closestY = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return dx * dx + dy * dy < r * r;
+}
+
+function update(dt) {
+  if (gameOver) return;
+
+  timeLeft -= dt;
+  timerAccumulator += dt;
+
+  if (timeLeft <= 0) {
+    timeLeft = 0;
+    gameOver = true;
+    ball.active = false;
+    charging = false;
+    showMessage("Final score: " + score, 99);
+    updateHUD();
+    return;
+  }
+
+  let move = 0;
+  if (keys["a"] || keys["arrowleft"]) move -= 1;
+  if (keys["d"] || keys["arrowright"]) move += 1;
+  player.x += move * player.speed * dt;
+  player.x = Math.max(30, Math.min(360, player.x));
+
+  // Defender patrols between the player and hoop.
+  defender.x += defender.vx * dt;
+  if (defender.x < 390 || defender.x > 710) {
+    defender.vx *= -1;
+    defender.x = Math.max(390, Math.min(710, defender.x));
+  }
+
+  // Defender tries to track the ball horizontally.
+  if (ball.active && ball.x > 330 && ball.x < 800) {
+    const desired = ball.x - defender.w / 2;
+    defender.x += Math.sign(desired - defender.x) * 110 * dt;
+  }
+
+  if (defender.cooldown > 0) {
+    defender.cooldown -= dt;
+    if (defender.cooldown <= 0 && defender.y >= defender.baseY - 1) {
+      defender.jumpV = -530 - Math.random() * 90;
+    }
+  }
+
+  defender.jumpV += gravity * dt;
+  defender.y += defender.jumpV * dt;
+  if (defender.y > defender.baseY) {
+    defender.y = defender.baseY;
+    defender.jumpV = 0;
+  }
+
+  if (charging && !ball.active) {
+    power += powerDirection * dt * 1.15;
+    if (power >= 1) { power = 1; powerDirection = -1; }
+    if (power <= 0.08) { power = 0.08; powerDirection = 1; }
+  }
+
+  if (!ball.active) {
+    ball.x = player.x + player.w + 9;
+    ball.y = player.y + 25;
+  } else {
+    const prevY = ball.y;
+    ball.vy += gravity * dt;
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+
+    // Defender's raised hands make the block area taller while jumping.
+    const handHeight = defender.y < defender.baseY - 25 ? 55 : 18;
+    if (circleRectCollision(
+      ball.x, ball.y, ball.r,
+      defender.x - 5, defender.y - handHeight,
+      defender.w + 10, defender.h + handHeight
+    )) {
+      blocked++;
+      showMessage("BLOCKED!", 1);
+      ball.active = false;
+      updateHUD();
+      setTimeout(() => { if (!gameOver) resetBall(); }, 350);
+      return;
+    }
+
+    // Backboard collision.
+    if (circleRectCollision(
+      ball.x, ball.y, ball.r,
+      hoop.backboardX, hoop.backboardY,
+      hoop.backboardW, hoop.backboardH
+    )) {
+      ball.x = hoop.backboardX - ball.r;
+      ball.vx = -Math.abs(ball.vx) * 0.72;
+    }
+
+    // Rim collisions.
+    const rimLeft = { x: hoop.rimX, y: hoop.rimY };
+    const rimRight = { x: hoop.rimX + hoop.rimW, y: hoop.rimY };
+
+    for (const rim of [rimLeft, rimRight]) {
+      const dx = ball.x - rim.x;
+      const dy = ball.y - rim.y;
+      const dist = Math.hypot(dx, dy);
+      const minDist = ball.r + 7;
+      if (dist < minDist && dist > 0) {
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const dot = ball.vx * nx + ball.vy * ny;
+        if (dot < 0) {
+          ball.vx -= 1.7 * dot * nx;
+          ball.vy -= 1.7 * dot * ny;
+          ball.vx *= 0.78;
+          ball.vy *= 0.78;
+          ball.touchedRim = true;
+        }
+      }
+    }
+
+    // Basket: ball crosses downward through the rim.
+    if (!ball.scored &&
+        prevY < hoop.rimY &&
+        ball.y >= hoop.rimY &&
+        ball.vy > 0 &&
+        ball.x > hoop.rimX + 10 &&
+        ball.x < hoop.rimX + hoop.rimW - 10) {
+      ball.scored = true;
+      score++;
+      showMessage(ball.touchedRim ? "Nice basket!" : "SWISH!", 1);
+      updateHUD();
+    }
+
+    // End the shot after scoring, hitting the ground, or leaving the screen.
+    if (ball.y > 535 || ball.x > 1000 || ball.x < -40) {
+      if (!ball.scored) {
+        misses++;
+        showMessage("Miss!", 0.8);
+        updateHUD();
+      }
+      ball.active = false;
+      setTimeout(() => { if (!gameOver) resetBall(); }, 300);
+    }
+  }
+
+  if (messageTimer > 0) messageTimer -= dt;
+  updateHUD();
+}
+
+function drawCourt() {
+  // Sky and wall
+  ctx.fillStyle = "#7fcdf4";
+  ctx.fillRect(0, 0, canvas.width, 350);
+
+  ctx.fillStyle = "#d58a43";
+  ctx.fillRect(0, 350, canvas.width, 210);
+
+  // Court markings
+  ctx.strokeStyle = "rgba(255,255,255,.85)";
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(0, 500);
+  ctx.lineTo(canvas.width, 500);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(785, 430, 150, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeRect(740, 300, 220, 200);
+
+  // Clouds
+  ctx.fillStyle = "rgba(255,255,255,.8)";
+  for (const [x,y] of [[100,80],[300,120],[600,70]]) {
+    ctx.beginPath();
+    ctx.arc(x, y, 28, 0, Math.PI*2);
+    ctx.arc(x+30, y-12, 34, 0, Math.PI*2);
+    ctx.arc(x+64, y, 27, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawHoop() {
+  // Pole
+  ctx.fillStyle = "#444";
+  ctx.fillRect(918, 105, 18, 395);
+  ctx.fillRect(870, 490, 80, 15);
+
+  // Backboard
+  ctx.fillStyle = "rgba(240,250,255,.65)";
+  ctx.fillRect(hoop.backboardX, hoop.backboardY, hoop.backboardW, hoop.backboardH);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(hoop.backboardX - 70, hoop.backboardY, 82, hoop.backboardH);
+
+  // Rim
+  ctx.strokeStyle = "#f04c23";
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(hoop.rimX, hoop.rimY);
+  ctx.lineTo(hoop.rimX + hoop.rimW, hoop.rimY);
+  ctx.stroke();
+
+  // Net
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 2;
+  for (let i = 0; i <= 6; i++) {
+    const x = hoop.rimX + i * (hoop.rimW / 6);
+    ctx.beginPath();
+    ctx.moveTo(x, hoop.rimY + 3);
+    ctx.lineTo(hoop.rimX + 16 + i * ((hoop.rimW - 32) / 6), hoop.rimY + 58);
+    ctx.stroke();
+  }
+  for (let y = 220; y < 260; y += 12) {
+    ctx.beginPath();
+    ctx.moveTo(hoop.rimX + 8, y);
+    ctx.lineTo(hoop.rimX + hoop.rimW - 8, y);
+    ctx.stroke();
+  }
+}
+
+function drawPerson(x, y, jersey, number, defending = false) {
+  // Legs
+  ctx.strokeStyle = "#1d1d1d";
+  ctx.lineWidth = 12;
+  ctx.beginPath();
+  ctx.moveTo(x + 18, y + 75);
+  ctx.lineTo(x + 12, y + 112);
+  ctx.moveTo(x + 40, y + 75);
+  ctx.lineTo(x + 48, y + 112);
+  ctx.stroke();
+
+  // Shoes
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(x + 2, y + 112);
+  ctx.lineTo(x + 18, y + 112);
+  ctx.moveTo(x + 42, y + 112);
+  ctx.lineTo(x + 60, y + 112);
+  ctx.stroke();
+
+  // Body
+  ctx.fillStyle = jersey;
+  ctx.fillRect(x + 5, y + 28, 50, 58);
+
+  // Head
+  ctx.fillStyle = "#8d542f";
+  ctx.beginPath();
+  ctx.arc(x + 30, y + 16, 18, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Hair
+  ctx.fillStyle = "#222";
+  ctx.beginPath();
+  ctx.arc(x + 30, y + 10, 18, Math.PI, Math.PI * 2);
+  ctx.fill();
+
+  // Arms
+  ctx.strokeStyle = "#8d542f";
+  ctx.lineWidth = 11;
+  ctx.beginPath();
+  if (defending) {
+    const raised = y < defender.baseY - 25;
+    ctx.moveTo(x + 8, y + 38);
+    ctx.lineTo(x - 8, y + (raised ? -20 : 14));
+    ctx.moveTo(x + 52, y + 38);
+    ctx.lineTo(x + 68, y + (raised ? -20 : 14));
+  } else {
+    ctx.moveTo(x + 8, y + 40);
+    ctx.lineTo(x - 2, y + 66);
+    ctx.moveTo(x + 52, y + 40);
+    ctx.lineTo(x + 66, y + 25);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 22px Arial";
+  ctx.textAlign = "center";
+  ctx.fillText(number, x + 30, y + 65);
+}
+
+function drawBall() {
+  ctx.fillStyle = "#f58220";
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "#222";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(ball.x - ball.r, ball.y);
+  ctx.lineTo(ball.x + ball.r, ball.y);
+  ctx.moveTo(ball.x, ball.y - ball.r);
+  ctx.lineTo(ball.x, ball.y + ball.r);
+  ctx.arc(ball.x, ball.y, ball.r * .65, -Math.PI/2, Math.PI/2);
+  ctx.stroke();
+}
+
+function drawAimGuide() {
+  if (ball.active || gameOver) return;
+  const angle = getAimAngle();
+  const startX = player.x + player.w + 9;
+  const startY = player.y + 25;
+  const guideSpeed = 480 + power * 430;
+
+  ctx.setLineDash([8,8]);
+  ctx.strokeStyle = "rgba(255,255,255,.9)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+
+  for (let t = 0; t < 0.85; t += 0.06) {
+    const x = startX + Math.cos(angle) * guideSpeed * t;
+    const y = startY + Math.sin(angle) * guideSpeed * t + .5 * gravity * t * t;
+    if (t === 0) ctx.moveTo(x,y);
+    else ctx.lineTo(x,y);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawPowerMeter() {
+  ctx.fillStyle = "rgba(0,0,0,.7)";
+  ctx.fillRect(25, 25, 220, 28);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(25, 25, 220, 28);
+
+  const gradient = ctx.createLinearGradient(25,0,245,0);
+  gradient.addColorStop(0, "#4cff4c");
+  gradient.addColorStop(.65, "#ffe44c");
+  gradient.addColorStop(1, "#ff3b3b");
+  ctx.fillStyle = gradient;
+  ctx.fillRect(29, 29, 212 * power, 20);
+
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 16px Arial";
+  ctx.textAlign = "left";
+  ctx.fillText("SHOT POWER", 25, 20);
+}
+
+function draw() {
+  drawCourt();
+  drawHoop();
+  drawAimGuide();
+  drawPerson(player.x, player.y, "#1749c7", "7", false);
+  drawPerson(defender.x, defender.y, "#cf202f", "23", true);
+  drawBall();
+  drawPowerMeter();
+
+  if (messageTimer > 0 || gameOver) {
+    ctx.fillStyle = "rgba(0,0,0,.65)";
+    ctx.fillRect(300, 70, 360, 70);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 34px Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(message, 480, 116);
+  }
+
+  if (gameOver) {
+    ctx.fillStyle = "rgba(0,0,0,.55)";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 52px Arial";
+    ctx.textAlign = "center";
+    ctx.fillText("TIME'S UP!", 480, 245);
+    ctx.font = "bold 32px Arial";
+    ctx.fillText("Final Score: " + score, 480, 300);
+    ctx.font = "22px Arial";
+    ctx.fillText("Press Restart to play again", 480, 345);
+  }
+}
+
+function gameLoop(now) {
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  dt = Math.min(dt, 0.033);
+  update(dt);
+  draw();
+  requestAnimationFrame(gameLoop);
+}
+
+document.addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+
+  if (e.code === "Space") {
+    e.preventDefault();
+    if (!charging && !ball.active && !gameOver) {
+      charging = true;
+      power = Math.max(power, .08);
+      powerDirection = 1;
+    }
+  }
+});
+
+document.addEventListener("keyup", e => {
+  keys[e.key.toLowerCase()] = false;
+  if (e.code === "Space" && charging) shoot();
+});
+
+function updateMousePosition(e) {
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+}
+
+canvas.addEventListener("mousemove", updateMousePosition);
+canvas.addEventListener("mousedown", e => {
+  updateMousePosition(e);
+  if (!ball.active && !gameOver) {
+    mouse.down = true;
+    charging = true;
+    power = Math.max(power, .08);
+    powerDirection = 1;
+  }
+});
+window.addEventListener("mouseup", e => {
+  if (mouse.down && charging) shoot();
+  mouse.down = false;
+});
+
+canvas.addEventListener("touchstart", e => {
+  e.preventDefault();
+  const touch = e.touches[0];
+  updateMousePosition(touch);
+  if (!ball.active && !gameOver) {
+    charging = true;
+    power = Math.max(power, .08);
+    powerDirection = 1;
+  }
+}, { passive: false });
+
+canvas.addEventListener("touchmove", e => {
+  e.preventDefault();
+  updateMousePosition(e.touches[0]);
+}, { passive: false });
+
+canvas.addEventListener("touchend", e => {
+  e.preventDefault();
+  if (charging) shoot();
+}, { passive: false });
+
+restartBtn.addEventListener("click", resetGame);
+
+resetGame();
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
+'''
+
+path = Path("/mnt/data/basketball_block_challenge.html")
+path.write_text(html, encoding="utf-8")
+print(f"Created: {path}")
